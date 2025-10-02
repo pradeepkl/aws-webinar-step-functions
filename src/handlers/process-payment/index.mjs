@@ -23,13 +23,25 @@ export const handler = async (event) => {
 
   const orderId = event.orderId;
   const amount = event.amount;
+  const customerId = event.customerId;
+  const metadata = event.metadata || {};
 
-  // Simulate payment processing with different scenarios
-  const random = Math.random();
+  // Deterministic failure based on specific inputs
+  
+  // 1. Customer ID ends with "FAIL" -> Payment fails
+  if (customerId && customerId.toUpperCase().endsWith('FAIL')) {
+    console.error('Payment failed - Customer ID ends with FAIL');
+    const err = new Error(JSON.stringify({
+      errorType: 'Payment.Failed',
+      errorMessage: 'Payment gateway declined the transaction - Card declined'
+    }));
+    err.name = 'Payment.Failed';
+    throw err;
+  }
 
-  // 10% chance of timeout (for retry demonstration)
-  if (random < 0.1) {
-    console.error('Payment timeout occurred');
+  // 2. Amount is exactly 9999 -> Payment timeout (will retry)
+  if (amount === 9999) {
+    console.error('Payment timeout - Amount is 9999');
     const err = new Error(JSON.stringify({
       errorType: 'Payment.Timeout',
       errorMessage: 'Payment gateway timeout - will retry'
@@ -38,18 +50,40 @@ export const handler = async (event) => {
     throw err;
   }
 
-  // 10% chance of payment failure
-  if (random < 0.2) {
-    console.error('Payment failed');
+  // 3. Metadata contains "forceFailure": true -> Payment fails
+  if (metadata.forceFailure === true) {
+    console.error('Payment failed - forceFailure flag set');
     const err = new Error(JSON.stringify({
       errorType: 'Payment.Failed',
-      errorMessage: 'Payment gateway declined the transaction'
+      errorMessage: 'Payment gateway declined - Insufficient funds'
     }));
     err.name = 'Payment.Failed';
     throw err;
   }
 
-  // Payment successful
+  // 4. Amount ends with 666 (e.g., 1666, 2666) -> Payment fails
+  if (amount % 1000 === 666 || amount.toString().endsWith('666')) {
+    console.error('Payment failed - Amount ends with 666');
+    const err = new Error(JSON.stringify({
+      errorType: 'Payment.Failed',
+      errorMessage: 'Payment gateway declined - Fraud detection triggered'
+    }));
+    err.name = 'Payment.Failed';
+    throw err;
+  }
+
+  // 5. Customer ID contains "TIMEOUT" -> Payment timeout
+  if (customerId && customerId.toUpperCase().includes('TIMEOUT')) {
+    console.error('Payment timeout - Customer ID contains TIMEOUT');
+    const err = new Error(JSON.stringify({
+      errorType: 'Payment.Timeout',
+      errorMessage: 'Payment gateway timeout - Network issue'
+    }));
+    err.name = 'Payment.Timeout';
+    throw err;
+  }
+
+  // Payment successful - proceed normally
   const paymentId = `PAY-${orderId}`;
 
   const payment = {
