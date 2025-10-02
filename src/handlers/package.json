@@ -1,0 +1,12 @@
+{
+  "name": "order-saga-handlers",
+  "version": "1.0.0",
+  "description": "Lambda handlers for Order Saga",
+  "type": "module",
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.705.0",
+    "@aws-sdk/lib-dynamodb": "^3.705.0",
+    "@aws-sdk/client-sns": "^3.705.0",
+    "@aws-sdk/client-sfn": "^3.705.0"
+  }
+}

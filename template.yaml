@@ -1,0 +1,464 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Order Placement Saga Orchestrator with Step Functions
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        ORDERS_TABLE: !Ref OrdersTable
+        INVENTORY_TABLE: !Ref InventoryTable
+        PAYMENTS_TABLE: !Ref PaymentsTable
+        NOTIFICATION_TOPIC: !Ref NotificationTopic
+
+Resources:
+  # ==================== DynamoDB Tables ====================
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: OrdersTable
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: InventoryTable
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: productId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: productId
+          KeyType: HASH
+
+  PaymentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: PaymentsTable
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: paymentId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: paymentId
+          KeyType: HASH
+
+  # ==================== SNS Topic ====================
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: OrderNotificationTopic
+      DisplayName: Order Notifications
+
+  # ==================== Lambda Functions ====================
+  CreateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: CreateOrder
+      CodeUri: src/handlers/create-order/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+
+  ReserveInventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ReserveInventory
+      CodeUri: src/handlers/reserve-inventory/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref InventoryTable
+
+  ProcessPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ProcessPayment
+      CodeUri: src/handlers/process-payment/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PaymentsTable
+
+  SendConfirmationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: SendConfirmation
+      CodeUri: src/handlers/send-confirmation/
+      Handler: index.handler
+      Policies:
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt NotificationTopic.TopicName
+
+  MarkOrderCompletedFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: MarkOrderCompleted
+      CodeUri: src/handlers/mark-completed/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+
+  ReleaseInventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ReleaseInventory
+      CodeUri: src/handlers/release-inventory/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref InventoryTable
+
+  RefundPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: RefundPayment
+      CodeUri: src/handlers/refund-payment/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PaymentsTable
+
+  CancelOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: CancelOrder
+      CodeUri: src/handlers/cancel-order/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+
+  # ==================== Step Functions IAM Role ====================
+  StepFunctionsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchLogsFullAccess
+      Policies:
+        - PolicyName: StepFunctionsLambdaInvokePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !GetAtt CreateOrderFunction.Arn
+                  - !GetAtt ReserveInventoryFunction.Arn
+                  - !GetAtt ProcessPaymentFunction.Arn
+                  - !GetAtt SendConfirmationFunction.Arn
+                  - !GetAtt MarkOrderCompletedFunction.Arn
+                  - !GetAtt ReleaseInventoryFunction.Arn
+                  - !GetAtt RefundPaymentFunction.Arn
+                  - !GetAtt CancelOrderFunction.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: '*'
+
+  # ==================== Step Functions State Machine ====================
+  OrderSagaStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: OrderPlacementSaga
+      Type: EXPRESS
+      Role: !GetAtt StepFunctionsExecutionRole.Arn
+      Definition:
+        Comment: Order Placement Saga Orchestrator with retries, fallback, choice, wait, parallel
+        StartAt: CreateOrder
+        States:
+          CreateOrder:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: !GetAtt CreateOrderFunction.Arn
+              Payload.$: $
+            ResultSelector:
+              orderId.$: $.Payload.orderId
+              customerId.$: $.Payload.customerId
+              items.$: $.Payload.items
+              amount.$: $.Payload.amount
+              status.$: $.Payload.status
+            ResultPath: $
+            Next: CheckOrderAmount
+            Catch:
+              - ErrorEquals:
+                  - States.ALL
+                ResultPath: $.error
+                Next: CancelOrder
+
+          CheckOrderAmount:
+            Type: Choice
+            Choices:
+              - Variable: $.amount
+                NumericGreaterThan: 10000
+                Next: HighValueApproval
+            Default: ReserveInventory
+
+          HighValueApproval:
+            Type: Wait
+            Seconds: 30
+            Comment: Simulates manual approval delay for high-value orders
+            Next: ReserveInventory
+
+          ReserveInventory:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: !GetAtt ReserveInventoryFunction.Arn
+              Payload.$: $
+            ResultSelector:
+              orderId.$: $.Payload.orderId
+              customerId.$: $.Payload.customerId
+              items.$: $.Payload.items
+              amount.$: $.Payload.amount
+              status.$: $.Payload.status
+              reservedItems.$: $.Payload.reservedItems
+              inventoryReserved.$: $.Payload.inventoryReserved
+            ResultPath: $
+            Next: ProcessPayment
+            Catch:
+              - ErrorEquals:
+                  - Inventory.OutOfStock
+                ResultPath: $.error
+                Next: CancelOrder
+              - ErrorEquals:
+                  - States.ALL
+                ResultPath: $.error
+                Next: CancelOrder
+
+          ProcessPayment:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: !GetAtt ProcessPaymentFunction.Arn
+              Payload.$: $
+            ResultSelector:
+              orderId.$: $.Payload.orderId
+              customerId.$: $.Payload.customerId
+              items.$: $.Payload.items
+              amount.$: $.Payload.amount
+              status.$: $.Payload.status
+              reservedItems.$: $.Payload.reservedItems
+              inventoryReserved.$: $.Payload.inventoryReserved
+              paymentId.$: $.Payload.paymentId
+              paymentStatus.$: $.Payload.paymentStatus
+            ResultPath: $
+            Next: NotifyAndConfirm
+            Retry:
+              - ErrorEquals:
+                  - Payment.Timeout
+                IntervalSeconds: 10
+                MaxAttempts: 3
+                BackoffRate: 2.0
+                Comment: Retry payment processing with exponential backoff
+            Catch:
+              - ErrorEquals:
+                  - Payment.Failed
+                ResultPath: $.error
+                Next: ReleaseInventory
+              - ErrorEquals:
+                  - States.ALL
+                ResultPath: $.error
+                Next: ReleaseInventory
+
+          NotifyAndConfirm:
+            Type: Parallel
+            Comment: Execute notification and order completion in parallel
+            Branches:
+              - StartAt: SendConfirmation
+                States:
+                  SendConfirmation:
+                    Type: Task
+                    Resource: arn:aws:states:::lambda:invoke
+                    Parameters:
+                      FunctionName: !GetAtt SendConfirmationFunction.Arn
+                      Payload.$: $
+                    End: true
+              - StartAt: MarkOrderCompleted
+                States:
+                  MarkOrderCompleted:
+                    Type: Task
+                    Resource: arn:aws:states:::lambda:invoke
+                    Parameters:
+                      FunctionName: !GetAtt MarkOrderCompletedFunction.Arn
+                      Payload.$: $
+                    End: true
+            ResultSelector:
+              orderId.$: $[0].Payload.orderId
+              customerId.$: $[0].Payload.customerId
+              amount.$: $[0].Payload.amount
+              notificationSent.$: $[0].Payload.notificationSent
+              orderCompleted.$: $[1].Payload.orderCompleted
+            ResultPath: $.result
+            Next: SuccessState
+            Catch:
+              - ErrorEquals:
+                  - Notification.Failed
+                ResultPath: $.error
+                Next: RefundPayment
+              - ErrorEquals:
+                  - States.ALL
+                ResultPath: $.error
+                Next: RefundPayment
+
+          SuccessState:
+            Type: Succeed
+            Comment: Order successfully completed
+
+          ReleaseInventory:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: !GetAtt ReleaseInventoryFunction.Arn
+              Payload.$: $
+            ResultPath: $.releaseResult
+            Next: CancelOrder
+            Comment: Compensating transaction - Release reserved inventory
+
+          RefundPayment:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: !GetAtt RefundPaymentFunction.Arn
+              Payload.$: $
+            ResultPath: $.refundResult
+            Next: ReleaseInventory
+            Comment: Compensating transaction - Refund payment
+
+          CancelOrder:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: !GetAtt CancelOrderFunction.Arn
+              Payload.$: $
+            End: true
+            Comment: Final compensating transaction - Cancel order
+
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt SagaLogGroup.Arn
+
+  SagaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/vendedlogs/states/OrderSaga
+      RetentionInDays: 7
+
+  # CloudWatch Logs Resource Policy for Step Functions
+  StepFunctionsLogPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: StepFunctionsLogPolicy
+      PolicyDocument: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "states.amazonaws.com"
+              },
+              "Action": [
+                "logs:CreateLogStream",
+                "logs:PutLogEvents",
+                "logs:PutLogEventsBatch"
+              ],
+              "Resource": "${SagaLogGroup.Arn}"
+            }
+          ]
+        }
+
+  # ==================== API Gateway ====================
+  OrderApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: OrderSagaAPI
+      StageName: prod
+      Cors:
+        AllowMethods: "'POST,GET,OPTIONS'"
+        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key'"
+        AllowOrigin: "'*'"
+
+  StartOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: StartOrderSaga
+      CodeUri: src/handlers/start-order/
+      Handler: index.handler
+      Policies:
+        - StepFunctionsExecutionPolicy:
+            StateMachineName: !GetAtt OrderSagaStateMachine.Name
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref OrderSagaStateMachine
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref OrderApi
+            Path: /orders
+            Method: POST
+
+  # ==================== Initialize Inventory Function ====================
+  InitInventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: InitializeInventory
+      CodeUri: src/handlers/init-inventory/
+      Handler: index.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref InventoryTable
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub "https://${OrderApi}.execute-api.${AWS::Region}.amazonaws.com/prod/orders"
+  
+  StateMachineArn:
+    Description: Order Saga State Machine ARN
+    Value: !Ref OrderSagaStateMachine
+  
+  NotificationTopicArn:
+    Description: SNS Topic for notifications
+    Value: !Ref NotificationTopic
+  
+  OrdersTableName:
+    Description: Orders DynamoDB Table
+    Value: !Ref OrdersTable
+  
+  InventoryTableName:
+    Description: Inventory DynamoDB Table
+    Value: !Ref InventoryTable
